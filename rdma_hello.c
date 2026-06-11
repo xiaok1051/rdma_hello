@@ -1,8 +1,11 @@
 /*
  * rdma_hello — RoCEv2 Hello World 测试程序
  *
- * 使用 raw libibverbs API，通过 TCP 辅助交换 QP 连接信息。
+ * 使用 raw libibverbs API（RC 模式 Send/Recv），通过 TCP 辅助带外交互 QP 连接信息。
  * 不依赖 rdma_cm（SoftRoCE 上 rdma_cm 的地址绑定有局限）。
+ *
+ * 控制面（TCP）:  交换双方的 QPN、PSN、GID，用于建立 QP 连接
+ * 数据面（RDMA）: 连接建立后通过 Send/Recv 收发消息
  *
  * Server:  rdma_hello -s [-p port]
  * Client:  rdma_hello -c <ip> [-p port]
@@ -22,22 +25,32 @@
 #define DEFAULT_PORT  18515
 #define TCP_BACKLOG   1
 
-/* 通过 TCP 交换的 QP 连接信息 */
+/*
+ * 通过 TCP 交换的 QP 连接信息。
+ *
+ * 双方各自填充本端信息发给对端，用于 RTR 阶段的 AH（Address Handle）配置。
+ * RoCEv2 不使用 LID（设为 0），靠 GID 寻址。
+ */
 struct qp_info {
-    uint16_t      lid;
-    uint32_t      qpn;
-    uint32_t      psn;
-    union ibv_gid gid;
+    uint16_t      lid;   /* InfiniBand LID，RoCE 下无用，填 0 */
+    uint32_t      qpn;   /* QP Number，ibv_create_qp 时分配 */
+    uint32_t      psn;   /* Packet Sequence Number，起始包序号，随机初始化 */
+    union ibv_gid gid;   /* Global ID，RoCEv2 使用 index 1（IPv4 格式的 GID） */
 };
 
-/* RDMA 本地资源 */
+/*
+ * RDMA 本地资源。
+ *
+ * 生命周期: ctx → pd → cq → mr (qp 单独创建，因为需要 pd 和 cq)
+ * 释放顺序: qp → mr → cq → pd → ctx
+ */
 struct rdma_res {
-    struct ibv_context *ctx;
-    struct ibv_pd      *pd;
-    struct ibv_cq      *cq;
-    struct ibv_qp      *qp;
-    struct ibv_mr      *mr;
-    char                buf[MSG_SIZE];
+    struct ibv_context *ctx;  /* IB 设备上下文，对应一个 RDMA 设备 */
+    struct ibv_pd      *pd;   /* 保护域，内存注册和 QP 创建都需要 */
+    struct ibv_cq      *cq;   /* 完成队列，poll 该队列获取 Send/Recv 完成状态 */
+    struct ibv_qp      *qp;   /* 队列对，包含 SQ（发送队列）和 RQ（接收队列） */
+    struct ibv_mr      *mr;   /* 内存区域，将 buf 注册到 NIC 可访问 */
+    char                buf[MSG_SIZE];  /* 收发缓冲区，NIC 通过 DMA 直接读写 */
 };
 
 /* ---- 辅助函数: TCP 收发连接信息 ---- */
@@ -171,6 +184,13 @@ static int create_qp(struct rdma_res *r)
 
 /* ---- RDMA 操作 ---- */
 
+/*
+ * 提交一个 Recv WR（接收请求）到 QP 的接收队列（RQ）。
+ *
+ * 在 RC 模式下，ibv_post_recv 只是将缓冲区注册到 RQ，实际数据到达后才被填充。
+ * 必须在 RTR 之前或之后调用（ibv_post_recv 不依赖 QP 状态），
+ * 但保证在数据到达前已提交，否则对端的 Send 会返回 RNR 错误。
+ */
 static int post_recv(struct rdma_res *r)
 {
     struct ibv_sge sge = {
@@ -187,6 +207,15 @@ static int post_recv(struct rdma_res *r)
     return ibv_post_recv(r->qp, &wr, &bad);
 }
 
+/*
+ * 提交一个 Send WR（发送请求）到 QP 的发送队列（SQ）。
+ *
+ * 先将消息拷贝到 DMA 缓冲区，然后下发 Send WR。
+ * IBV_SEND_SIGNALED 表示完成时会在 CQ 中产生一个完成事件，
+ * 这样才能用 wait_cq 确认发送完成。
+ *
+ * 对于 RC QP，IBV_WR_SEND 会让对端 RQ 收到该消息（类似于 TCP 的 send）。
+ */
 static int post_send(struct rdma_res *r, const char *msg)
 {
     strncpy(r->buf, msg, MSG_SIZE - 1);
@@ -208,6 +237,13 @@ static int post_send(struct rdma_res *r, const char *msg)
     return ibv_post_send(r->qp, &wr, &bad);
 }
 
+/*
+ * 轮询 CQ（完成队列），等待上一次 Send/Recv WR 完成。
+ *
+ * 每 2ms 轮询一次，最多等 2 秒（1000 次）。
+ * RC 模式下，Send WR 完成 = 数据已从本端发出（对端 RQ 已接收）；
+ * Recv WR 完成 = 数据已到达本端缓冲区。
+ */
 static int wait_cq(struct rdma_res *r)
 {
     struct ibv_wc wc;
@@ -225,10 +261,19 @@ static int wait_cq(struct rdma_res *r)
     return -1;
 }
 
-/* ---- QP 连接状态机 ---- */
+/*
+ * QP 状态机 — INIT
+ *
+ * 这是 QP 的初始状态，指定 PKey、端口号、以及本端允许的访问权限。
+ * 只有进入 INIT 后才能过渡到 RTR。
+ */
 
 static int qp_transition_init(struct ibv_qp *qp, uint8_t port)
 {
+    /*
+     * RESET → INIT：配置 PKey、端口号、和对本端内存的访问权限。
+     * REMOTE_WRITE 允许对端通过 RDMA write（或 Send）写入本端内存。
+     */
     struct ibv_qp_attr attr = {
         .qp_state        = IBV_QPS_INIT,
         .pkey_index      = 0,
@@ -239,6 +284,17 @@ static int qp_transition_init(struct ibv_qp *qp, uint8_t port)
         IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
 }
 
+/*
+ * QP 状态机 — RTR（Ready to Receive）
+ *
+ * 设置对端的 QPN、PSN、以及基于 GID 的 Address Handle（AH）。
+ * AH 包含路由信息（源端口、GID、Hop Limit 等），NIC 据此封装 RoCEv2 报文。
+ * 进入 RTR 后 QP 即可接收对端发来的数据。
+ *
+ * 关键参数：
+ *   sgid_index = 1 → RoCEv2 使用 GID index 1（IPv4 格式的 GID）
+ *   hop_limit  = 1 → 报文只在子网内传播，不会被路由器转发
+ */
 static int qp_transition_rtr(struct ibv_qp *qp, uint8_t port,
                              uint32_t dest_qpn, uint32_t psn,
                              union ibv_gid *gid)
@@ -258,7 +314,7 @@ static int qp_transition_rtr(struct ibv_qp *qp, uint8_t port,
         },
     };
     memcpy(&attr.ah_attr.grh.dgid, gid, sizeof(*gid));
-    attr.ah_attr.grh.sgid_index = 1;  /* GID index 1 = RoCEv2 (IPv4) */
+    attr.ah_attr.grh.sgid_index = 1;
     attr.ah_attr.grh.hop_limit  = 1;
     attr.ah_attr.grh.traffic_class = 0;
 
@@ -267,13 +323,19 @@ static int qp_transition_rtr(struct ibv_qp *qp, uint8_t port,
         IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER);
 }
 
+/*
+ * QP 状态机 — RTS（Ready to Send）
+ *
+ * 设置重传参数和本端发端的 PSN。进入 RTS 后 QP 即可发送数据。
+ * Retry/RNR 参数：指定报文丢失或远端未就绪时的重试行为。
+ */
 static int qp_transition_rts(struct ibv_qp *qp, uint32_t psn)
 {
     struct ibv_qp_attr attr = {
         .qp_state        = IBV_QPS_RTS,
-        .timeout         = 14,
-        .retry_cnt       = 7,
-        .rnr_retry       = 7,
+        .timeout         = 14,   /* 本地超时时间（约 4.096μs * 2^timeout） */
+        .retry_cnt       = 7,    /* 报文丢失后的重试次数 */
+        .rnr_retry       = 7,    /* 远端 RNR（未就绪）时的重试次数，7 = 无限 */
         .sq_psn          = psn,
         .max_rd_atomic   = 1,
     };
@@ -282,7 +344,18 @@ static int qp_transition_rts(struct ibv_qp *qp, uint32_t psn)
         IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC);
 }
 
-/* ---- Server ---- */
+/* ---- Server 端流程 ----
+ *
+ *  1. 打开 RDMA 设备，分配 PD/CQ/MR
+ *  2. 创建 QP（RESET 状态）
+ *  3. 读取本端 GID，生成随机 PSN
+ *  4. TCP listen/accept 等待客户端连接
+ *  5. 通过 TCP 交换 QPN/PSN/GID
+ *  6. QP 状态迁移: RESET → INIT → RTR → RTS
+ *     (INIT 后 post_recv 准备接收缓冲区)
+ *  7. 等待 CQ 完成 → 收到客户端消息
+ *  8. post_send 回复 → 等待 CQ 完成
+ */
 
 static int run_server(int port)
 {
@@ -346,7 +419,18 @@ out:
     return ret;
 }
 
-/* ---- Client ---- */
+/* ---- Client 端流程 ----
+ *
+ *  1. 打开 RDMA 设备，分配 PD/CQ/MR
+ *  2. 创建 QP（RESET 状态）
+ *  3. 读取本端 GID，生成随机 PSN
+ *  4. TCP connect 连接到服务器
+ *  5. 通过 TCP 交换 QPN/PSN/GID
+ *  6. QP 状态迁移: RESET → INIT → RTR → RTS
+ *  7. post_recv 准备接收缓冲区
+ *  8. post_send 发送消息 → 等待 CQ 完成
+ *  9. wait_cq 等待服务器回复
+ */
 
 static int run_client(const char *ip, int port)
 {
@@ -406,7 +490,15 @@ out:
     return ret;
 }
 
-/* ---- Main ---- */
+/* ---- Main ----
+ *
+ *  Usage:
+ *    rdma_hello -s            # 启动 server（等待客户端连接）
+ *    rdma_hello -c <ip>       # 启动 client（连接指定 server IP）
+ *    rdma_hello -s -p 12345   # 指定端口（默认 18515）
+ *
+ *  注意：server + client 不能在同一台机器上运行（通过同一物理端口），
+ *  因为两个 QP 会冲突。测试时请用两台机器或两个 netns。*/
 
 int main(int argc, char *argv[])
 {

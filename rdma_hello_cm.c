@@ -2,7 +2,11 @@
  * rdma_hello_cm — RoCEv2 Hello World (librdmacm 版)
  *
  * 使用 librdmacm + RDMA_PS_IB 实现 RDMA SEND/RECV 双向通信。
- * SoftRoCE 上 RDMA_PS_TCP 不可用，RDMA_PS_IB 正常工作。
+ * rdma_cm 自动处理 QP 状态机（INIT → RTR → RTS）和连接管理，
+ * 相比 raw verbs + TCP 带外交换的方式，代码更简洁。
+ *
+ * 注意：SoftRoCE 上 RDMA_PS_TCP 不可用（地址绑定受限），
+ * RDMA_PS_IB 正常工作。Server 必须用 -b 指定本端 IP。
  *
  * Server:  rdma_hello_cm -s -b <bind_ip> [-p port]
  * Client:  rdma_hello_cm -c <server_ip> [-p port]
@@ -18,6 +22,14 @@
 
 #define MSG_SIZE 64
 
+/*
+ * RDMA 资源。
+ *
+ * 对比 raw verbs 版 (rdma_hello.c)：
+ *   - 没有 ctx：cm_id->verbs 持有 ibv_context 引用
+ *   - 没有 qp：由 rdma_create_qp 创建并关联到 cm_id
+ *   - 释放时需先 rdma_destroy_qp 再销毁 cm_id
+ */
 struct rdma_res {
     struct ibv_pd *pd;
     struct ibv_cq *cq;
@@ -59,7 +71,15 @@ static void res_free(struct rdma_res *r)
     free(r);
 }
 
-/* ---- RDMA 操作 ---- */
+/* ---- RDMA 数据面操作 ----
+ *
+ * post_recv / post_send / wait_cq 与 raw verbs 版完全一致：
+ *   post_recv — 提交接收请求到 RQ（数据到达时填充缓冲区）
+ *   post_send — 拷贝消息到 DMA 缓冲区后提交 IBV_WR_SEND
+ *   wait_cq  — 轮询 CQ 等待操作完成（每 2ms 一次，最多 2 秒）
+ *
+ * 区别：QP 通过 cm_id 持有，因此函数多一个 qp 参数。
+ */
 
 static int post_recv(struct ibv_qp *qp, struct rdma_res *r)
 {
@@ -110,7 +130,19 @@ static int wait_cq(struct rdma_res *r)
     return -1;
 }
 
-/* ---- 分配 cm_id + 绑定 ---- */
+/* ---- 分配 cm_id + 绑定 ----
+ *
+ * rdma_cm 的事件模型：
+ *   1. rdma_create_event_channel — 创建事件通道（类似 epoll fd）
+ *   2. rdma_create_id           — 在通道上创建 cm_id（一个连接端点）
+ *   3. rdma_bind_addr           — 绑定 IP/端口，此时自动选择 RDMA 设备
+ *   4. rdma_listen / rdma_connect — 发起或接受连接
+ *   5. rdma_get_cm_event        — 从通道获取连接事件（阻塞）
+ *   6. rdma_ack_cm_event        — 确认事件处理完毕
+ *
+ * RDMA_PS_IB 是 InfiniBand 原生协议标识符，SoftRoCE 下正常工作。
+ * RDMA_PS_TCP 需要 TCP/IP 栈支持，SoftRoCE 上不可用。
+ */
 
 static int setup_cm_id(struct rdma_event_channel *ec,
                        struct rdma_cm_id **id,
@@ -140,7 +172,24 @@ static int setup_cm_id(struct rdma_event_channel *ec,
     return 0;
 }
 
-/* ---- Server ---- */
+/* ---- Server 端流程 ----
+ *
+ *  1. 创建事件通道 + cm_id，绑定 IP/端口，开始 listen
+ *  2. 等待 CONNECT_REQUEST 事件 → 获取 child cm_id
+ *  3. 基于 child->verbs 分配 PD/CQ/MR
+ *  4. rdma_create_qp — 自动创建 QP 并关联到 cm_id
+ *  5. post_recv 准备接收缓冲区
+ *  6. rdma_accept — 接受连接，rdma_cm 自动完成 QP 状态机
+ *  7. 等待 ESTABLISHED 事件 → 连接就绪
+ *  8. wait_cq 收到客户端消息
+ *  9. post_send 回复
+ * 10. rdma_disconnect 断开 + 等待 DISCONNECTED 事件
+ *
+ * rdma_cm 与 raw verbs 的关键区别：
+ *   不需要手动执行 QP 状态迁移（INIT → RTR → RTS），
+ *   rdma_accept/rdma_connect 内部自动处理。
+ *   QP 通过 cm_id 管理（child->qp），不单独持有。
+ */
 
 static int run_server(const char *bind_ip, int port)
 {
@@ -229,7 +278,25 @@ out:
     return ret;
 }
 
-/* ---- Client ---- */
+/* ---- Client 端流程 ----
+ *
+ *  1. 创建事件通道 + cm_id
+ *  2. rdma_resolve_addr — 地址解析（将目标 IP 映射到 RDMA 设备 + GID）
+ *  3. rdma_resolve_route — 路由解析（确定路径，RoCE 内路由基本是直连）
+ *  4. 基于 cm_id->verbs 分配 PD/CQ/MR
+ *  5. rdma_create_qp — 创建 QP 关联到 cm_id
+ *  6. post_recv 提前准备接收缓冲区
+ *  7. rdma_connect — 发起连接，rdma_cm 自动完成握手和 QP 状态机
+ *  8. 等待 ESTABLISHED 事件 → 连接就绪
+ *  9. post_send 发送消息
+ * 10. wait_cq 等待服务器回复
+ * 11. rdma_disconnect 断开
+ *
+ * 与 raw verbs 版本的区别：
+ *   - 不需要手动交换 QPN/PSN/GID，rdma_cm 内部通过 CM 报文交换
+ *   - 不需要手动调用 qp_transition_*，rdma_cm 自动处理
+ *   - 多了一步地址/路由解析（rdma_cm 的寻址过程）
+ */
 
 static int run_client(const char *server_ip, int port)
 {
@@ -325,7 +392,15 @@ out:
     return ret;
 }
 
-/* ---- Main ---- */
+/* ---- Main ----
+ *
+ *  Usage:
+ *    rdma_hello_cm -s -b <bind_ip>          # server（必须指定绑定的 IP）
+ *    rdma_hello_cm -c <server_ip>           # client
+ *    rdma_hello_cm -s -b 192.168.64.4 -p 12345
+ *
+ *  注意 server 必须用 -b 指定本端 IP（SoftRoCE 上 INADDR_ANY 绑不定），
+ *  因为 rdma_bind_addr 需要一个具体的 IP 来选择 RDMA 设备。 */
 
 int main(int argc, char *argv[])
 {
