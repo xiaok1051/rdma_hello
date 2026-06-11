@@ -1,10 +1,18 @@
 CFLAGS = -Wall -Wextra
 LDLIBS = -libverbs
 
+ALL = rdma_hello rdma_hello_cm rdma_hello_rw
+
+all: $(ALL)
+
 rdma_hello: rdma_hello.c
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+rdma_hello_cm: rdma_hello_cm.c
+	$(CC) $(CFLAGS) -o $@ $^ -libverbs -lrdmacm
+
+rdma_hello_rw: rdma_hello_rw.c
 
 clean:
-	rm -f rdma_hello
+	rm -f $(ALL)
 
-.PHONY: clean
+.PHONY: all clean
