@@ -1,0 +1,6 @@
+*.o
+*.a
+*.so
+*.out
+rdma_hello
+rdma_hello_cm
